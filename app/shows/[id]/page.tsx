@@ -26,6 +26,7 @@ import {
   relativeShowDate,
 } from "@/lib/format";
 import type { Bonus } from "@/db/schema";
+import { ParseDealTermsPanel } from "./_components/ParseDealTermsPanel";
 
 const COMP_LABELS: Record<string, string> = {
   artist_gl: "Artist guest list",
@@ -248,6 +249,16 @@ export default async function ShowDetailPage({
                       </div>
                     </div>
                   )}
+
+                  <ParseDealTermsPanel
+                    dealId={deal.id}
+                    hasFreetext={!!deal.dealNotesFreetext?.trim()}
+                    parsedTermsAt={
+                      deal.parsedTermsAt
+                        ? (deal.parsedTermsAt as Date).toISOString()
+                        : null
+                    }
+                  />
                 </>
               ) : (
                 <div className="text-[13px] text-ink-400">

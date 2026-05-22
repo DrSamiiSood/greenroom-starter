@@ -125,6 +125,15 @@ export const deals = sqliteTable("deals", {
   bonusesJson: text("bonuses_json"),
   dealNotesFreetext: text("deal_notes_freetext"),
 
+  // AI-parsed deal term fields. Populated when booker clicks "Parse Deal Terms".
+  // marketingRecoupScope is the critical ambiguity flag from the Coastal Spell dispute:
+  // was the recoup inside the expense cap or an additional deduction off gross?
+  marketingRecoupAmount: real("marketing_recoup_amount"),
+  marketingRecoupScope: text("marketing_recoup_scope", {
+    enum: ["inside_cap", "outside_cap"],
+  }),
+  parsedTermsAt: integer("parsed_terms_at", { mode: "timestamp" }),
+
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
 });
 
@@ -279,6 +288,9 @@ export const settlements = sqliteTable("settlements", {
 
   signoffText: text("signoff_text"),
   notes: text("notes"),
+
+  // Set when the TM completes the structured signoff flow (vs. freetext sign-off).
+  structuredSignoffAt: integer("structured_signoff_at", { mode: "timestamp" }),
 });
 
 // -------- Type exports for convenience --------

@@ -27,8 +27,25 @@ import {
   formatMoney,
   formatShowDateFull,
 } from "@/lib/format";
-import type { Settlement, Recoup } from "@/db/schema";
+import type { Settlement, Recoup, Deal } from "@/db/schema";
 import { Logomark } from "@/components/brand/logo";
+
+// Phrases that indicate the artist team affirmatively signed off.
+// Matched case-insensitively against signoffText.
+const POSITIVE_SIGNOFF_PATTERNS = [
+  /\blooks\s+good\b/i,
+  /\blooks\s+fine\b/i,
+  /\ball\s+good\b/i,
+  /\bgood\s+to\s+go\b/i,
+  /\bapproved\b/i,
+  /\bconfirmed\b/i,
+  /^\s*ok[ay]?\s*[.!—–-]?/i, // "OK", "Okay", "OK." at start of text
+];
+
+function hasPositiveSignoff(signoffText: string | null | undefined): boolean {
+  if (!signoffText) return false;
+  return POSITIVE_SIGNOFF_PATTERNS.some((re) => re.test(signoffText));
+}
 
 const RECOUP_LABELS: Record<Recoup["category"], string> = {
   marketing: "Marketing",
@@ -78,6 +95,12 @@ export default async function SettlePage({
   const isDisputed = settlement?.status === "disputed" || settlement?.status === "revised" || !!settlement?.disputedAt;
   const disputedRecoupValue = disputedRecoups.reduce((s, r) => s + r.amount, 0);
 
+  // Flag: settlement is 'disputed' but the signoff text is positive ("Looks good", etc.)
+  // This is the pattern confirmed in the DB: TM signs off at 2am, agent disputes next morning.
+  const signoffContradiction =
+    settlement?.status === "disputed" &&
+    hasPositiveSignoff(settlement.signoffText);
+
   return (
     <div className={`px-12 py-10 max-w-7xl ${isDisputed ? "bg-gradient-to-b from-rose-50/30 via-canvas to-canvas" : ""}`}>
       <BackLink showId={show.id} />
@@ -106,6 +129,39 @@ export default async function SettlePage({
           {formatShowDateFull(show.date)}
         </div>
       </div>
+
+      {/* Contradiction flag: signed off with positive language but status is disputed */}
+      {signoffContradiction && (
+        <div className="mb-6 rounded-lg border-2 border-rose-300/80 bg-rose-50/60 p-5">
+          <div className="flex gap-3">
+            <AlertTriangle className="h-5 w-5 text-rose-700 mt-0.5 shrink-0" />
+            <div className="flex-1 min-w-0">
+              <div className="text-[13.5px] font-semibold text-rose-900">
+                Sign-off contradiction detected
+              </div>
+              <p className="text-[12.5px] text-rose-800 mt-1.5 leading-relaxed">
+                This settlement is marked <strong>Disputed</strong>, but the recorded sign-off text
+                is positive — suggesting the tour manager approved at the table, and the dispute
+                was raised afterward (likely by the agent or manager reviewing the statement the
+                next morning).
+              </p>
+              {settlement?.signoffText && (
+                <div className="mt-3 rounded-md bg-white/70 ring-1 ring-rose-200/60 px-3.5 py-2.5">
+                  <div className="eyebrow text-[9.5px] text-rose-600 mb-1">Recorded sign-off</div>
+                  <div className="text-[12.5px] text-ink-800 leading-relaxed italic">
+                    &ldquo;{settlement.signoffText}&rdquo;
+                  </div>
+                </div>
+              )}
+              <p className="text-[11.5px] text-rose-700 mt-3 leading-relaxed">
+                This is a known pattern: tour managers sign off at 2am to unblock load-out, then
+                agents dispute on the morning review. The sign-off record does <em>not</em> mean
+                the dispute is invalid — it means the dispute originated post-signature.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Disputed callout */}
       {isDisputed && disputedRecoupValue > 0 && (
@@ -144,8 +200,25 @@ export default async function SettlePage({
 
         {recoups.length > 0 && <RecoupsSection recoups={recoups} />}
 
+        {/* Structured signoff: deal terms + math side-by-side so TM can verify before signing */}
+        {settlement && (
+          <StructuredSignoffSection
+            deal={deal}
+            settlement={settlement}
+            grossSoFar={grossSoFar}
+            totalFees={totalFees}
+            totalExpenses={totalExpenses}
+            totalToArtist={
+              calc.supported ? calc.totalToArtist : (settlement.totalToArtist ?? null)
+            }
+            calcSteps={calc.supported ? calc.steps : []}
+            isContradicted={signoffContradiction}
+          />
+        )}
+
+        {/* Legacy freetext signoff — kept for records that pre-date the structured flow */}
         {settlement && (settlement.signoffText || settlement.notes) && (
-          <SignoffSection settlement={settlement} />
+          <SignoffSection settlement={settlement} isContradicted={signoffContradiction} />
         )}
       </div>
 
@@ -658,19 +731,224 @@ function RecoupsSection({ recoups }: { recoups: Recoup[] }) {
   );
 }
 
-function SignoffSection({ settlement }: { settlement: Settlement }) {
+type CalcStep = { label: string; value: number; note?: string };
+
+function StructuredSignoffSection({
+  deal,
+  settlement,
+  grossSoFar,
+  totalFees,
+  totalExpenses,
+  totalToArtist,
+  calcSteps,
+  isContradicted,
+}: {
+  deal: Deal;
+  settlement: Settlement;
+  grossSoFar: number;
+  totalFees: number;
+  totalExpenses: number;
+  totalToArtist: number | null;
+  calcSteps: CalcStep[];
+  isContradicted: boolean;
+}) {
+  const hasParsedScope = deal.marketingRecoupScope != null;
+  const scopeLabel =
+    deal.marketingRecoupScope === "inside_cap"
+      ? "Inside expense cap"
+      : deal.marketingRecoupScope === "outside_cap"
+        ? "Outside cap (deducted from gross)"
+        : null;
+
+  const termRows: { label: string; value: string; note?: string; flagged?: boolean }[] = [];
+
+  if (deal.guaranteeAmount != null) {
+    termRows.push({ label: "Guarantee", value: formatMoney(deal.guaranteeAmount) });
+  }
+  if (deal.percentage != null) {
+    termRows.push({
+      label: "Percentage",
+      value: `${(deal.percentage * 100).toFixed(0)}%${deal.percentageBasis ? ` of ${deal.percentageBasis}` : ""}`,
+    });
+  }
+  if (deal.expenseCap != null) {
+    termRows.push({ label: "Expense cap", value: formatMoney(deal.expenseCap) });
+  }
+  if (deal.hospitalityCap != null) {
+    termRows.push({ label: "Hospitality cap", value: formatMoney(deal.hospitalityCap) });
+  }
+  if (deal.marketingRecoupAmount != null) {
+    termRows.push({
+      label: "Marketing recoup",
+      value: formatMoney(deal.marketingRecoupAmount),
+      note: scopeLabel ?? "Scope not yet clarified",
+      flagged: !hasParsedScope,
+    });
+  }
+
   return (
-    <Card>
+    <Card accent={isContradicted ? "rose" : "brand"}>
       <CardHeader>
-        <CardTitle>Sign-off & notes</CardTitle>
+        <div>
+          <CardTitle>Structured sign-off review</CardTitle>
+          <CardDescription>
+            Deal terms and settlement math side-by-side. Review each line before signing.
+          </CardDescription>
+        </div>
+        <DealTypeBadge type={deal.dealType} />
+      </CardHeader>
+      <CardContent className="space-y-6">
+        {/* Deal terms grid */}
+        {termRows.length > 0 && (
+          <div>
+            <div className="eyebrow text-[10px] text-ink-400 mb-3">Agreed deal terms</div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-4">
+              {termRows.map((row) => (
+                <div key={row.label}>
+                  <div className="eyebrow text-[10px] text-ink-400 mb-0.5">{row.label}</div>
+                  <div className={`text-[13px] font-mono tabular ${row.flagged ? "text-amber-700" : "text-ink-900"}`}>
+                    {row.value}
+                  </div>
+                  {row.note && (
+                    <div className={`text-[11px] mt-0.5 leading-snug ${row.flagged ? "text-amber-600 font-medium" : "text-ink-400"}`}>
+                      {row.note}
+                      {row.flagged && " — use “Parse Deal Terms” to clarify"}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+            {deal.parsedTermsAt && (
+              <div className="text-[11px] text-ink-400 mt-3">
+                Terms parsed from notes on{" "}
+                {new Date(deal.parsedTermsAt as Date).toLocaleDateString("en-US", {
+                  month: "short",
+                  day: "numeric",
+                  year: "numeric",
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Settlement math */}
+        <div>
+          <div className="eyebrow text-[10px] text-ink-400 mb-3">Settlement math</div>
+          <div className="rounded-lg bg-canvas-soft ring-1 ring-ink-200/50 divide-y divide-ink-100/60">
+            <MathRow label="Gross box office" value={formatMoney(grossSoFar)} />
+            <MathRow
+              label="Platform & CC fees"
+              value={`− ${formatMoney(totalFees)}`}
+              muted
+            />
+            <MathRow
+              label="Net box office"
+              value={formatMoney(grossSoFar - totalFees)}
+              bold
+            />
+            <MathRow
+              label="Expenses (passed through)"
+              value={`− ${formatMoney(totalExpenses)}`}
+              muted
+            />
+            {calcSteps.map((step, i) => (
+              <MathRow
+                key={i}
+                label={step.label}
+                value={formatMoney(step.value)}
+                note={step.note}
+              />
+            ))}
+            {totalToArtist != null && (
+              <MathRow
+                label="Total to artist"
+                value={formatMoney(totalToArtist)}
+                bold
+                accent
+              />
+            )}
+          </div>
+        </div>
+
+        {/* Sign-off status chip */}
+        <div className="flex items-center justify-between pt-1">
+          <div className="text-[12px] text-ink-500">
+            {settlement.structuredSignoffAt
+              ? `Structured sign-off recorded ${new Date(settlement.structuredSignoffAt as Date).toLocaleDateString("en-US", { month: "short", day: "numeric" })}`
+              : "No structured sign-off recorded yet"}
+          </div>
+          {isContradicted ? (
+            <PlainBadge variant="rose">Sign-off contradicted by dispute</PlainBadge>
+          ) : settlement.status === "signed" || settlement.status === "paid" || settlement.status === "finalized" ? (
+            <PlainBadge variant="brand">Signed</PlainBadge>
+          ) : settlement.status === "disputed" ? (
+            <PlainBadge variant="rose">Disputed</PlainBadge>
+          ) : (
+            <PlainBadge variant="default">Pending sign-off</PlainBadge>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function MathRow({
+  label,
+  value,
+  note,
+  muted = false,
+  bold = false,
+  accent = false,
+}: {
+  label: string;
+  value: string;
+  note?: string;
+  muted?: boolean;
+  bold?: boolean;
+  accent?: boolean;
+}) {
+  return (
+    <div className={`flex items-baseline justify-between px-4 py-2.5 ${bold ? "font-semibold" : ""}`}>
+      <div>
+        <div className={`text-[13px] ${muted ? "text-ink-400" : "text-ink-700"}`}>{label}</div>
+        {note && <div className="text-[11px] text-ink-400 mt-0.5">{note}</div>}
+      </div>
+      <div className={`text-[13.5px] font-mono tabular ${accent ? "text-brand-700 font-bold" : muted ? "text-ink-400" : "text-ink-900"}`}>
+        {value}
+      </div>
+    </div>
+  );
+}
+
+function SignoffSection({
+  settlement,
+  isContradicted = false,
+}: {
+  settlement: Settlement;
+  isContradicted?: boolean;
+}) {
+  return (
+    <Card accent={isContradicted ? "rose" : undefined}>
+      <CardHeader>
+        <div>
+          <CardTitle>Sign-off & notes</CardTitle>
+          {isContradicted && (
+            <CardDescription className="text-rose-700">
+              Sign-off text is positive but status is disputed — see contradiction flag above.
+            </CardDescription>
+          )}
+        </div>
+        {isContradicted && (
+          <PlainBadge variant="rose">Contradiction</PlainBadge>
+        )}
       </CardHeader>
       <CardContent className="space-y-5">
         {settlement.signoffText && (
           <div>
-            <div className="eyebrow text-[10px] text-ink-500 mb-2">
+            <div className={`eyebrow text-[10px] mb-2 ${isContradicted ? "text-rose-600" : "text-ink-500"}`}>
               From the artist team
             </div>
-            <div className="text-[13px] text-ink-800 bg-canvas-soft rounded-lg p-4 ring-1 ring-ink-200/60 leading-relaxed">
+            <div className={`text-[13px] text-ink-800 rounded-lg p-4 ring-1 leading-relaxed ${isContradicted ? "bg-rose-50/40 ring-rose-200/60" : "bg-canvas-soft ring-ink-200/60"}`}>
               &ldquo;{settlement.signoffText}&rdquo;
             </div>
           </div>
